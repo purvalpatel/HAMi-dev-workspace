@@ -141,6 +141,25 @@ Verify the GPU allocated to Kubernetes nodes:
 
 <img width="416" height="218" alt="image" src="https://github.com/user-attachments/assets/31e22bb6-b21d-41c3-8275-daf880917c96" />  
 
+Here,
+`nvidia.com/gpu : 80` means, 8 NVIDIA GPU Devices.<br>
+HAMi `deviceSplitCount`: 10
+
+Then,
+```
+8 Physical GPUs × 10 Logical GPU slots = 80
+```
+
+Check HAMi GPU Configuration:
+```
+kubectl get configmap -A | grep -i hami
+OR
+helm get values hami -n kube-system
+OR
+kubectl describe node <node-name>
+```
+
+
 All cases, step by step: [docs/06-test-cases.md](docs/06-test-cases.md)
 
 ---
