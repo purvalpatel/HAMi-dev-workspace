@@ -137,6 +137,10 @@ scripts/verify-allocation.sh hami-lab case=case1           # 15 pods sharing 4 p
 scripts/cleanup.sh case1
 ```
 
+Verify the GPU allocated to Kubernetes nodes:
+
+<img width="416" height="218" alt="image" src="https://github.com/user-attachments/assets/31e22bb6-b21d-41c3-8275-daf880917c96" />  
+
 All cases, step by step: [docs/06-test-cases.md](docs/06-test-cases.md)
 
 ---
