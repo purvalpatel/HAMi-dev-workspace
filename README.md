@@ -60,18 +60,20 @@ Kubernetes hands out GPUs **whole**. HAMi slices each physical GPU into **virtua
 
 ## Quick start with setup
 
-
-
 ```bash
 git clone https://github.com/purvalpatel/HAMi-dev-workspace.git && cd HAMi-dev-workspace
 export GPU_NODE=<your-gpu-node>
+```
 
+Check GPU availability of GPU accross the cluster before and after the HAMi installation.
+```
 # Case 0a: BEFORE (stock NVIDIA plugin still installed)
 scripts/gpu-status.sh                                      # capacity: 4
 kubectl apply -f manifests/case0-before-hami.yaml
 kubectl -n gpu-demo scale deploy gpu-app --replicas=10     # → 4 Running, 6 Pending
 kubectl delete namespace gpu-demo
 ```
+
 ### Remove stock Nvidia-Device-Plugin.
 Remove the stock NVIDIA device plugin. HAMi ships its own device plugin that also registers nvidia.com/gpu. The HAMi plugin and the official NVIDIA plugin must not coexist on the same node both registering the same resource causes conflicts.
 
