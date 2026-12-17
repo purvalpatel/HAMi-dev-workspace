@@ -1,5 +1,7 @@
 # Developement Workspace with HAMi
 
+## Introduction:
+
 ### Fractional GPUs, multi-tenant isolation and smarter scheduling on Kubernetes
 
 > A reproducible test environment for **HAMi** (Heterogeneous AI Computing Virtualization Middleware, a CNCF Sandbox project).
@@ -56,10 +58,10 @@ Kubernetes hands out GPUs **whole**. HAMi slices each physical GPU into **virtua
 
 ---
 
-## Quick start
+## Quick start with setup
 
 ```bash
-git clone https://github.com/purvalpatel/HAMi-dev-workspace.git && cd hami-meets-openkubes
+git clone https://github.com/purvalpatel/HAMi-dev-workspace.git && cd HAMi-dev-workspace
 export GPU_NODE=<your-gpu-node>
 
 # Case 0a: BEFORE (stock NVIDIA plugin still installed)
@@ -96,7 +98,7 @@ All cases, step by step: [docs/06-test-cases.md](docs/06-test-cases.md)
 ## Repository layout
 
 ```
-hami-meets-openkubes/
+HAMi-dev-workspace/
 ├── README.md
 ├── docs/                           # 01–07, read in order
 ├── manifests/
@@ -154,4 +156,5 @@ hami-meets-openkubes/
 - CNCF Sandbox: https://www.cncf.io/projects/
 
 # Create Developement workspace
+
 [https://github.com/purvalpatel/jupyterhub-setup/blob/a3db5388c057d42ab6e7725a55f5a0fde200b3d0/jupyterhub-with-NVIDIA-GPU.md](https://github.com/purvalpatel/jupyterhub-setup/blob/a3db5388c057d42ab6e7725a55f5a0fde200b3d0/jupyterhub-with-NVIDIA-GPU.md)
