@@ -59,7 +59,7 @@ Kubernetes hands out GPUs **whole**. HAMi slices each physical GPU into **virtua
 ## Quick start
 
 ```bash
-git clone https://github.com/Avesh-code/hami-meets-openkubes.git && cd hami-meets-openkubes
+git clone https://github.com/purvalpatel/HAMi-dev-workspace.git && cd hami-meets-openkubes
 export GPU_NODE=<your-gpu-node>
 
 # Case 0a: BEFORE (stock NVIDIA plugin still installed)
