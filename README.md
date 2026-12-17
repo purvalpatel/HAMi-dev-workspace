@@ -1,4 +1,4 @@
-# HAMi Meets openkubes
+# Developement Workspace with HAMi
 
 ### Fractional GPUs, multi-tenant isolation and smarter scheduling on Kubernetes
 
@@ -152,3 +152,6 @@ hami-meets-openkubes/
 - HAMi GitHub: https://github.com/Project-HAMi/HAMi
 - Helm chart values: https://github.com/Project-HAMi/HAMi/blob/master/charts/hami/README.md
 - CNCF Sandbox: https://www.cncf.io/projects/
+
+# Create Developement workspace
+[https://github.com/purvalpatel/jupyterhub-setup/blob/a3db5388c057d42ab6e7725a55f5a0fde200b3d0/jupyterhub-with-NVIDIA-GPU.md](https://github.com/purvalpatel/jupyterhub-setup/blob/a3db5388c057d42ab6e7725a55f5a0fde200b3d0/jupyterhub-with-NVIDIA-GPU.md)
