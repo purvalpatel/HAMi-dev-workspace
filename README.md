@@ -145,6 +145,8 @@ Here,
 `nvidia.com/gpu : 80` means, 8 NVIDIA GPU Devices.<br>
 HAMi `deviceSplitCount`: 10
 
+This we have to configure inside `values.yaml` at the time of HAMi installation.
+<br>
 Then,
 ```
 8 Physical GPUs × 10 Logical GPU slots = 80
