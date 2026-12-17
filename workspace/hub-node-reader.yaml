@@ -1,0 +1,59 @@
+# Extra permissions for the JupyterHub hub's Users & Resources page and server-start checks
+# (hub.extraConfig.workspace-admin in values.yaml), on top of what the z2jh chart grants:
+#   - read nodes (assigned node and its GPU count), persistent volumes (whether a user's files are
+#     tied to one node) and storage classes (the storage dropdowns, and which classes can resize).
+#     All cluster-scoped, so a ClusterRole - read-only.
+#   - patch persistent volume claims in the hub's namespace, to grow a user's volume from the page.
+#     The chart's own hub Role can create and delete them, but not patch.
+#
+#   kubectl apply -f hub-node-reader.yaml
+#
+# Assumes the chart is installed in namespace "jhub" (its hub ServiceAccount is named "hub").
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jhub-hub-node-reader
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "persistentvolumes"]
+    verbs: ["get", "list"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jhub-hub-node-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: jhub-hub-node-reader
+subjects:
+  - kind: ServiceAccount
+    name: hub
+    namespace: jhub
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jhub-hub-volume-resizer
+  namespace: jhub
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jhub-hub-volume-resizer
+  namespace: jhub
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jhub-hub-volume-resizer
+subjects:
+  - kind: ServiceAccount
+    name: hub
+    namespace: jhub
