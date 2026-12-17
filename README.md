@@ -60,6 +60,8 @@ Kubernetes hands out GPUs **whole**. HAMi slices each physical GPU into **virtua
 
 ## Quick start with setup
 
+
+
 ```bash
 git clone https://github.com/purvalpatel/HAMi-dev-workspace.git && cd HAMi-dev-workspace
 export GPU_NODE=<your-gpu-node>
@@ -69,16 +71,58 @@ scripts/gpu-status.sh                                      # capacity: 4
 kubectl apply -f manifests/case0-before-hami.yaml
 kubectl -n gpu-demo scale deploy gpu-app --replicas=10     # → 4 Running, 6 Pending
 kubectl delete namespace gpu-demo
+```
+### Remove stock Nvidia-Device-Plugin.
+Remove the stock NVIDIA device plugin. HAMi ships its own device plugin that also registers nvidia.com/gpu. The HAMi plugin and the official NVIDIA plugin must not coexist on the same node both registering the same resource causes conflicts.
+
+```
+# find how it was deployed first
+helm list -A | grep -i gpu
+kubectl -n kube-system get daemonset | grep -i nvidia
+
 
 # Install (full guide: docs/05-hami-installation.md)
 kubectl -n kube-system delete daemonset <nvidia-device-plugin-daemonset>   # remove the stock plugin
+```
+
+Label your GPU Nodes
+```
 kubectl label node $GPU_NODE gpu=on --overwrite
 kubectl version | grep -i server                                          # → imageTag below
+```
+
+### Install HAMi with Helm chart
+```
 helm repo add hami-charts https://project-hami.github.io/HAMi && helm repo update
 helm install hami hami-charts/hami \
   --set scheduler.kubeScheduler.imageTag=<vX.YY.Z> \
   -n kube-system
+```
 
+Verify the installation:
+```
+kubectl -n kube-system get pods | grep hami
+```
+Expected — one device-plugin pod per GPU node plus the scheduler, all Running:
+```
+hami-device-plugin-xxxxx   2/2   Running   0   ...
+hami-device-plugin-yyyyy   2/2   Running   0   ...
+hami-scheduler-zzzzz       2/2   Running   0   ...
+```
+Confirm the nodes now advertise vGPUs (physical × split count, default ×10):
+```
+kubectl get node <gpu-node> -o jsonpath='{.status.capacity.nvidia\.com/gpu}{"\n"}'
+# node with 8 physical GPUs should now report 80
+```
+
+Confirm HAMi inventoried the physical cards:
+```
+kubectl get node <gpu-node> -o yaml | grep -i hami.io/node-nvidia-register
+# lists each GPU UUID, index, count (split), devmem (MiB), devcore
+```
+
+Test cases
+```
 # Case 0b: AFTER
 scripts/gpu-status.sh                                      # capacity: 40
 kubectl apply -f manifests/case0-after-hami.yaml           # same app + nvidia.com/gpumem: 4096
