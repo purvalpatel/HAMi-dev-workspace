@@ -7,7 +7,7 @@ Two images are built from this repo, always as a pair from the same commit:
 | CPU (base) | [`Dockerfile`](Dockerfile) | `ml-workspace:<commit>` | ~30 GB |
 | GPU | [`gpu-flavor/Dockerfile`](gpu-flavor/Dockerfile), on top of the CPU image | `ml-workspace:<commit>-gpu` | ~58 GB |
 
-Registry: `docker-dmz.nuvoai.io/ap57438v/ml-workspace`. The tag is the short git commit ID of the
+Registry: `docker-dmz.registry.io/ap57438v/ml-workspace`. The tag is the short git commit ID of the
 code the image was built from, so every image can be traced back to its source.
 
 The GPU image is built **on top of** the CPU image (`ARG_WORKSPACE_BASE_IMAGE`). Almost everything
@@ -21,14 +21,14 @@ rebuilt**, CPU first.
 - About **120 GB free** under `/var/lib/docker` for a full build of both images: ~30 GB CPU image,
   ~58 GB GPU image, plus build cache. See [Running out of disk](#running-out-of-disk).
 - Network access to Ubuntu, conda-forge, PyPI, NVIDIA's CUDA repo, GitHub and SourceForge.
-- Push access to `docker-dmz.nuvoai.io` (`docker login docker-dmz.nuvoai.io`).
+- Push access to `docker-dmz.registry.io` (`docker login docker-dmz.registry.io`).
 - A checkout of this repo. Our fork is the `myfork` remote; `origin` is the upstream
   `ml-tooling/ml-workspace`, which doesn't have our changes.
 
 ## 1. Get the code
 
 ```bash
-cd /home/merai/ml-workspace                       # the checkout on the build server
+cd /home/xxxx/ml-workspace                       # the checkout on the build server
 git config --global --add safe.directory "$PWD"   # only needed when building as root in another user's checkout
 git pull myfork main
 git status -s                                     # must print nothing - build only committed code
@@ -43,7 +43,7 @@ Run the builds inside `tmux` or `screen` - they take a long time, and a dropped 
 otherwise kills them.
 
 ```bash
-REG=docker-dmz.nuvoai.io/ap57438v/ml-workspace
+REG=docker-dmz.registry.io/ap57438v/ml-workspace
 TAG=$(git rev-parse --short HEAD)
 
 # CPU (base) image
@@ -83,7 +83,7 @@ docker run --rm --entrypoint grep $REG:$TAG-gpu -o -- "--storage-driver=[a-z-]*"
 ## 4. Push
 
 ```bash
-docker login docker-dmz.nuvoai.io
+docker login docker-dmz.registry.io
 docker push $REG:$TAG
 docker push $REG:$TAG-gpu
 ```

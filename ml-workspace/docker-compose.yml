@@ -1,6 +1,6 @@
 services:
   ml-workspace:
-    image: docker-dmz.nuvoai.io/ap57438v/ml-workspace:b36e5d8
+    image: docker-dmz.registry.io/ap57438v/ml-workspace:b36e5d8
     container_name: ml-workspace
     hostname: ml-workspace
     restart: unless-stopped

@@ -114,7 +114,7 @@ spec:
         kubernetes.io/hostname: mhgp036
       containers:
         - name: ml-workspace
-          image: docker-dmz.nuvoai.io/ap57438v/ml-workspace:b36e5d8-gpu
+          image: docker-dmz.registry.io/ap57438v/ml-workspace:b36e5d8-gpu
           ports:
             - containerPort: 8080
           envFrom:

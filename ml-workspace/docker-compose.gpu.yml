@@ -1,6 +1,6 @@
 services:
   ml-workspace-gpu:
-    image: docker-dmz.nuvoai.io/ap57438v/ml-workspace:b36e5d8-gpu
+    image: docker-dmz.registry.io/ap57438v/ml-workspace:b36e5d8-gpu
     container_name: ml-workspace-gpu
     hostname: ml-workspace-gpu
     restart: unless-stopped
