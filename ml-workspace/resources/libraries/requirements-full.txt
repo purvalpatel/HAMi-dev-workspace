@@ -1,0 +1,271 @@
+# Auto-generated via library evaluation notebook
+
+alembic
+amqp
+anyio
+Augmentor
+Bottleneck
+Faker
+ImageHash
+MechanicalSoup
+PyMySQL
+addict
+albumentations
+altair
+annoy
+arrow
+attrs # version pinned earlier (conda block / Dockerfile) - left unpinned here to avoid downgrading it
+autograd
+autokeras
+bandit
+bayesian-optimization
+# blaze==0.10.1 # removed: Blaze has been unmaintained since ~2016
+boltons
+bqplot
+cassandra-driver
+category_encoders
+celery
+# chainer==7.8.0 # removed: Chainer development stopped in 2019 (superseded by PyTorch)
+chardet
+cloudant
+# coremltools==4.1
+csvkit
+oracledb # renamed from cx-Oracle (deprecated; its legacy setup.py build also fails under modern setuptools since it assumes pkg_resources is always available)
+cytoolz
+dask-ml
+dask
+dataset
+datasketch
+deap
+dgl
+diamond
+distributed
+dm-sonnet
+docker
+# edward==1.3.5 # removed: Edward was discontinued (superseded by Edward2/TensorFlow Probability)
+einops
+elasticsearch-dsl
+elasticsearch
+eli5
+# empyrical # removed: unmaintained since Quantopian shut down in 2020; no wheel, only a source
+# tarball whose legacy versioneer.py-based build fails under modern pip/setuptools
+# fairseq # removed: unmaintained since ~2022; its published sdist is broken
+# (FileNotFoundError: fairseq/version.txt) and fails to build on any current Python
+fastai
+fastapi
+featuretools
+flashtext
+flatbuffers
+folium
+foolbox
+fs
+ftfy
+fuzzywuzzy
+gensim
+geocoder
+geojson
+# geoplotlib # removed: unmaintained since 2016; its setup.py uses use_2to3, which setuptools
+# removed entirely around 2021 - fails to even build metadata on any current Python/pip
+geopy
+# gluoncv==0.10.3 # removed: requires mxnet, which was moved to the Apache Attic (retired) in 2023
+# gluonnlp==0.10.0 # removed: requires mxnet, which was moved to the Apache Attic (retired) in 2023
+google-cloud-storage
+google_images_download
+gpytorch
+graphene
+grip
+gunicorn
+gym
+holoviews
+hyperopt
+h5py # version pinned earlier (conda block / Dockerfile) - left unpinned here to avoid downgrading it
+# imageai==2.1.6
+imbalanced-learn
+imgaug
+imutils
+inflect
+influxdb
+ipyparallel
+jax
+jaxlib
+jellyfish
+joblib # version pinned earlier (conda block / Dockerfile) - left unpinned here to avoid downgrading it
+jsonpickle
+jupyter-packaging
+jupyterlab-widgets
+kafka-python
+kaggle
+keract
+# keras==2.4.3 # removed: standalone pin removed - tensorflow now bundles Keras 3 itself
+# Keras-Applications==1.0.8 # removed: folded into tensorflow/keras itself
+# Keras-Preprocessing==1.1.2 # removed: folded into tensorflow/keras itself
+keras-rl
+keras-tuner
+keras-vis
+kiwisolver
+kmodes
+knockknock
+kombu
+langid
+lazycluster
+leather
+librosa
+lifelines
+# lightfm # removed: unmaintained since 2020; its setup.py has a known bug
+# (AttributeError: 'dict' object has no attribute '__LIGHTFM_SETUP__') under modern setuptools
+lightgbm
+lime
+line_profiler
+lmdb
+luigi
+lxml
+Markdown
+MarkupSafe
+marshmallow
+matplotlib # version pinned earlier (conda block / Dockerfile) - left unpinned here to avoid downgrading it
+memory_profiler
+mesh-tensorflow
+metric-learn
+micawber
+minio
+mlflow
+mlxtend
+# mmdnn==0.3.1 # removed: MMdnn (Microsoft) has been unmaintained since ~2020
+# modin==0.9.1
+mongo-connector
+motor
+mrjob
+mysqlclient
+neo4j-driver
+nevergrad
+nose2
+onnx
+onnxruntime
+optuna
+pandarallel
+pandas-datareader
+pandas-summary
+pandasql
+path # renamed from path.py
+peewee
+petl
+pickledb
+pipdeptree
+plotly
+prettytable
+psycopg2
+py-spy
+pyahocorasick
+pydub
+pyecharts
+pyexcel-xlsx
+pyfunctional
+pyhdb
+pyinstrument
+pylama
+pyod
+pyodbc
+pyro-ppl
+pytesseract
+# pytextrank==3.1.1 Comment: requires a version of graphviz currently not supported by gluoncv
+python-magic
+pytorch-ignite
+# pytorch-lightning==1.3.4 Comment: remove as it is not compatible with tensorboard~=2.5 yet but others, like tensorflow, require that
+pytorch-nlp
+PyYAML # version pinned earlier (conda block / Dockerfile) - left unpinned here to avoid downgrading it
+pyzmq # version pinned earlier (conda block / Dockerfile) - left unpinned here to avoid downgrading it
+redis
+requests-html
+rich
+rope
+safety
+sagemaker
+scalene
+scikit-optimize
+scikit-plot
+scikit-surprise
+scipy # version pinned earlier (conda block / Dockerfile) - left unpinned here to avoid downgrading it
+scrapy
+sentencepiece
+shap
+sklearn-pandas
+skorch
+smart-open
+spektral
+stop-words
+streamlit
+streamz
+tables
+tablib
+tensorboard # version pinned earlier (conda block / Dockerfile) - left unpinned here to avoid downgrading it
+# tensorflow-addons==0.13.0 # removed: officially deprecated/archived by Google in 2024
+tensorflow-datasets
+tensorflow-hub
+tensorflow-model-optimization
+tensorflow-text
+tensorflowonspark
+tensorlayer
+tensorly
+tensorpack
+textacy
+textblob
+textdistance
+tf-explain
+tflearn
+# theano==1.0.5 # removed: Theano development stopped in 2020, no Python 3.12 support
+thinc
+tinydb
+tokenizers
+torch # version pinned earlier (conda block / Dockerfile) - left unpinned here to avoid downgrading it
+torch-geometric
+torchsummary
+torchvision # version pinned earlier (conda block / Dockerfile) - left unpinned here to avoid downgrading it
+torchaudio # version pinned earlier (conda block / Dockerfile) - left unpinned here to avoid downgrading it
+# torchtext==0.10.0 # removed: deprecated by Meta in 2023, final release 0.18, no longer updated for newer torch
+tpot
+transformers
+# tsfresh==0.18.0 Comment: has a dependency to matrixprofile which has a conflict of the protobuf library
+tslearn
+typing-extensions
+umap-learn
+vega
+vega_datasets
+vispy
+vowpalwabbit
+websockets
+wordcloud
+xarray
+# xlearn==0.40a1 # removed: xlearn's last release was an alpha in 2018, unmaintained since
+xlrd
+xmltodict
+yapf
+yappi
+# yellowbrick==1.3.post1
+yfinance
+you-get
+# pycaret==2.3.1
+crc32c
+SoundFile
+gpflow
+
+# Jupyter
+facets-overview
+jupyter-client # not pinned - JupyterLab 4 requires the modern (2.x) jupyter-server stack, not the old 1.x/6.x/4.x pins from this file's original version
+jupyter-console # not pinned - JupyterLab 4 requires the modern (2.x) jupyter-server stack, not the old 1.x/6.x/4.x pins from this file's original version
+jupyter-core # not pinned - JupyterLab 4 requires the modern (2.x) jupyter-server stack, not the old 1.x/6.x/4.x pins from this file's original version
+jupyter-kernel-gateway
+jupyter-server # not pinned - JupyterLab 4 requires the modern (2.x) jupyter-server stack, not the old 1.x/6.x/4.x pins from this file's original version
+jupyter-server-proxy
+nbval
+papermill
+pivottablejs
+pythreejs
+# qgrid==1.3.1 # removed: unmaintained since 2020, incompatible with modern ipywidgets/JupyterLab
+
+# jupyter_http_over_ws==0.0.7
+# Brokern: nbinteract==0.2.5
+# TOO big: apache-libcloud==3.2.0
+# Move to google utils: pandas-gbq==0.13.0
+# too big tensorflow-probability==0.9.0
+# out of date: records==0.5.3
+# adanet==0.9.0 -> too many pinned dependencies

@@ -1,0 +1,209 @@
+# ml-workspace on Kubernetes.
+#
+# GPU access: this pod does NOT request nvidia.com/gpu from Kubernetes. The GPU is handed to the
+# container directly by the NVIDIA container runtime, selected by NVIDIA_VISIBLE_DEVICES in the
+# ml-workspace-gpu ConfigMap below. To move this workspace to another GPU:
+#   kubectl -n ml-workspace edit configmap ml-workspace-gpu
+#   kubectl -n ml-workspace rollout restart deployment/ml-workspace     # env vars are only read at pod start
+#
+# Tradeoff: Kubernetes doesn't know this pod uses a GPU, so it won't stop another workload from
+# landing on the same physical GPU, and there's no memory/core limit. Pick a GPU nobody
+# else uses (`nvidia-smi` on the node) and pin the pod to that node (nodeSelector below).
+#
+# Prerequisites:
+#   - The NVIDIA container runtime as containerd's default runtime on the node - this cluster has
+#     no `nvidia` RuntimeClass, so no runtimeClassName is set (adding one that doesn't exist makes
+#     the API server reject every pod: "RuntimeClass "nvidia" not found").
+#   - The `local-path-worker` StorageClass (cluster default) must list the node in nodePathMap -
+#     otherwise the PVCs stay Pending ("config doesn't contain node ...").
+#   - Pod Security admission `privileged` level on the namespace (label below): Docker-in-Docker
+#     needs SYS_ADMIN/NET_ADMIN and unconfined seccomp/AppArmor, which `baseline` forbids. The
+#     container itself is NOT privileged: true - that would expose every GPU on the node via /dev.
+#   - Kubernetes >= 1.30 for securityContext.appArmorProfile.
+#
+# Usage:
+#   kubectl apply -f ml-workspace.yaml
+#   kubectl -n ml-workspace get pods -o wide
+#   kubectl -n ml-workspace port-forward svc/ml-workspace 8080:8080   # or use the NodePort
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ml-workspace
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ml-workspace-auth
+  namespace: ml-workspace
+stringData:
+  WORKSPACE_AUTH_USER: changeme-username
+  WORKSPACE_AUTH_PASSWORD: changeme-password
+  VNC_PW: changeme-vnc-password
+
+---
+# GPU assignment, kept out of the Deployment so it can be changed without editing it. Loaded into
+# the container with envFrom - edit here, then `kubectl rollout restart` the Deployment.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ml-workspace-gpu
+  namespace: ml-workspace
+data:
+  # Which of the node's GPUs this pod gets: an index ("0"), a comma list ("0,1"), a UUID
+  # ("GPU-..."), "all", or "void" for none. Overrides the image's NVIDIA_VISIBLE_DEVICES=all.
+  NVIDIA_VISIBLE_DEVICES: "0"
+  NVIDIA_DRIVER_CAPABILITIES: compute,utility
+
+---
+# The developer's only persistent storage: mounted at /home/<user> (dotfiles, VS Code settings,
+# shell history, code, data), and its workspace/ subfolder also at /workspace - see volumeMounts.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ml-workspace-data
+  namespace: ml-workspace
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 200Gi
+
+---
+# Nested Docker's image/layer storage (/var/lib/docker), kept off the pod's own overlay filesystem.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ml-workspace-docker
+  namespace: ml-workspace
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 100Gi
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ml-workspace
+  namespace: ml-workspace
+  labels:
+    app: ml-workspace
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate   # avoid two pods fighting over the same ReadWriteOnce PVCs during a rollout
+  selector:
+    matchLabels:
+      app: ml-workspace
+  template:
+    metadata:
+      labels:
+        app: ml-workspace
+    spec:
+      # Pinned to one node because
+      # the GPU in the ml-workspace-gpu ConfigMap is on that specific node, and the local-path PVCs
+      # live on whichever node they were first created on.
+      nodeSelector:
+        kubernetes.io/hostname: mhgpd010-50
+      containers:
+        - name: ml-workspace
+          image: docker-dmz.nuvoai.io/ap57438v/ml-workspace:b36e5d8-gpu
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - secretRef:
+                name: ml-workspace-auth
+            # NVIDIA_VISIBLE_DEVICES / NVIDIA_DRIVER_CAPABILITIES. Don't also set them under env:
+            # here - env: wins over envFrom, so the ConfigMap would be silently ignored.
+            - configMapRef:
+                name: ml-workspace-gpu
+          securityContext:
+            # Not privileged: true - a privileged container gets the node's entire /dev, so every
+            # GPU would be visible regardless of NVIDIA_VISIBLE_DEVICES. Grant only what the
+            # nested dockerd needs instead.
+            privileged: false
+            capabilities:
+              add: ["SYS_ADMIN", "NET_ADMIN", "SYS_RESOURCE"]
+            seccompProfile:
+              type: Unconfined
+            appArmorProfile:
+              type: Unconfined
+          lifecycle:
+            postStart:
+              # Unprivileged containers get /sys/fs/cgroup and /proc/sys read-only, which breaks
+              # nested `docker run` and dockerd's ip_forward setup. Remount both read-write, then
+              # do the same cgroup v2 setup as Docker's official dind script (move all processes
+              # into /init so controllers can be delegated to child cgroups). If dockerd starts
+              # before this finishes and exits, supervisor's autorestart brings it back.
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    mount -o remount,rw /sys/fs/cgroup
+                    mount -o remount,rw,bind /proc/sys
+                    sysctl -w net.ipv4.ip_forward=1
+                    if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+                      mkdir -p /sys/fs/cgroup/init
+                      for i in 1 2 3 4 5; do
+                        xargs -rn1 < /sys/fs/cgroup/cgroup.procs > /sys/fs/cgroup/init/cgroup.procs 2>/dev/null || :
+                        sed -e 's/ / +/g' -e 's/^/+/' < /sys/fs/cgroup/cgroup.controllers \
+                          > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null && break
+                        sleep 1
+                      done
+                    fi
+                    true
+          resources:
+            requests:
+              cpu: "4"
+              memory: 16Gi
+              ephemeral-storage: 10Gi
+            limits:
+              cpu: "4"
+              memory: 16Gi
+              ephemeral-storage: 30Gi   # only this pod is evicted if it overuses node disk
+          volumeMounts:
+            - name: data
+              mountPath: /home/changeme-username   # must match WORKSPACE_AUTH_USER above
+            # Same PVC again: Jupyter, VS Code and the terminal all default to /workspace, so it
+            # is backed by /home/<user>/workspace - one volume holds everything.
+            - name: data
+              mountPath: /workspace
+              subPath: workspace
+            - name: docker-data
+              mountPath: /var/lib/docker
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: ml-workspace-data
+        - name: docker-data
+          persistentVolumeClaim:
+            claimName: ml-workspace-docker
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ml-workspace
+  namespace: ml-workspace
+spec:
+  type: NodePort
+  selector:
+    app: ml-workspace
+  ports:
+    - port: 8080
+      targetPort: 8080
+      nodePort: 30079

@@ -1,0 +1,1159 @@
+# Multi-user ml-workspace on Kubernetes: Zero to JupyterHub (z2jh) Helm chart values.
+#
+# Who does what:
+#   Developers: sign up at /hub/signup, wait for an admin's approval, log in. Their home page
+#     ("Access your server") has Start/Stop and three tiles: JupyterLab (/user/<name>/lab),
+#     Desktop (/user/<name>/tools/vnc/), VS Code (/user/<name>/tools/vscode/). No resource
+#     choices - they get what the admin assigned. Nav bar: Home and Change password only.
+#   Admins: "Users & Resources" (/hub/resources) - one table of every user: approve / reject
+#     sign-ups, revoke logins, set each user's node, GPUs, CPU and RAM (- / + buttons) and image,
+#     reset passwords. Changes apply on the user's next server start; a user with nothing assigned
+#     can't start a server. The stock JupyterHub Admin page (/hub/admin) is still there for
+#     starting/stopping/deleting servers.
+#   A GPU can be assigned to several users (they take turns on it and share its memory, with no
+#   per-user memory limit - the page says who shares what). The hub refuses to assign or start
+#   with a GPU index the node doesn't have, or a node other than the one holding the user's files.
+#   Storage, on the same page: each user's home volume (/home/<user>, /workspace, Docker data) -
+#     at least 200 GB, storage class chosen before their first start (a volume's class can't change
+#     later) - plus any number of extra volumes, each with its own class, size and mount path (e.g.
+#     /data), addable any time and mounted from the next start. Volumes can grow if their class
+#     allows resizing (allowVolumeExpansion), never shrink; removing an extra volume only stops
+#     mounting it - its data stays in its PVC (claim-<user>-<name>) until deleted with kubectl.
+#   Assignments are stored in /srv/jupyterhub/user-resources.json on the hub's database volume.
+#
+# Storage: one persistent volume per user (claim-<username>) holding /home/<username>, /workspace
+# and nested Docker's /var/lib/docker.
+#
+# Prerequisites (not created by this chart):
+#   1. The NVIDIA container runtime as each GPU node's default containerd runtime. GPUs are
+#      assigned by an admin and handed over via NVIDIA_VISIBLE_DEVICES - no device plugin
+#      or nvidia.com/gpu request is involved, so Kubernetes doesn't track them. The Users &
+#      Resources page shows which hub users have which GPU, but it can't see GPUs used by pods
+#      outside this hub (e.g. other teams' HAMi pods) - keep those off the GPUs you assign.
+#   2. The image built from this repo with the VNC fix (VNC_PW="" -> no VNC password), pushed to
+#      the registry under the tags in IMAGES (hub.extraConfig.workspace-admin) below.
+#   3. The image's jupyterhub package must have the SAME major version as the hub this chart runs
+#      (`docker run --rm --entrypoint pip <image> show jupyterhub` vs. the chart's appVersion).
+#   4. A namespace allowing the `privileged` Pod Security level (nested Docker needs SYS_ADMIN,
+#      NET_ADMIN and unconfined seccomp/AppArmor - the pods themselves are not privileged: true):
+#        kubectl create ns jhub
+#        kubectl label ns jhub pod-security.kubernetes.io/enforce=privileged
+#   5. Extra hub permissions (read nodes, volumes, storage classes; resize volumes):
+#        kubectl apply -f hub-node-reader.yaml
+#   6. GPU nodes labelled with their GPU count. Automatic on every node via NVIDIA GPU Feature
+#      Discovery (labels only - it doesn't hand out GPUs, so it doesn't clash with HAMi):
+#        helm repo add nvdp https://nvidia.github.io/k8s-device-plugin && helm repo update
+#        helm upgrade --install gfd nvdp/nvidia-device-plugin -n gpu-feature-discovery --create-namespace \
+#          --set devicePlugin.enabled=false --set gfd.enabled=true
+#        kubectl get nodes -L nvidia.com/gpu.count,nvidia.com/gpu.product     # check
+#      Or per node by hand (also overrides GFD):  kubectl label node <node> ml-workspace/gpu-count=8
+#      Nodes with neither label count as CPU-only (assigning gpus there is refused).
+#      The page lists every node, control-plane (master) nodes included; assigning a master or a
+#      tainted node makes the hub tolerate its taints for that user.
+#      Keep a node out of the list:               kubectl label node <node> ml-workspace/hidden=true
+#   7. Storage that works on every node you assign. Network storage (NFS, Ceph, Longhorn) lets a
+#      user be moved to any node. Node-local storage (local-path) works too, but each user's files
+#      then stay on the node of their first start, and the hub refuses any other node afterwards;
+#      local-path also needs DEFAULT_PATH_FOR_NON_LISTED_NODES (or every node listed) in its
+#      config, or volumes can't be created on unlisted nodes.
+#
+# Install / upgrade: don't run helm by hand - edit config.env and run ./deploy.sh (see
+# FULL-SETUP.md). This file holds no installation-specific values: images, namespace, NodePort,
+# admin user, storage class and the hub's node are supplied by deploy.sh, which reads config.env
+# and detects the rest from the cluster. Steps 4 and 5 above are done by deploy.sh too.
+
+hub:
+  # nodeSelector, db.pvc.storageClassName and extraEnv (WORKSPACE_IMAGES) are supplied by
+  # deploy.sh. With node-local storage (e.g. local-path) it pins the hub to the node holding its
+  # database volume (hub-db-dir: users, passwords, assignments) - or, on a first install, to a node
+  # where that storage class already works; with network storage the hub isn't pinned.
+  db:
+    pvc:
+      annotations:
+        # `helm uninstall` would otherwise delete hub-db-dir - every account, password and resource
+        # assignment. With this it stays, and a later install picks it up again.
+        helm.sh/resource-policy: keep
+  config:
+    JupyterHub:
+      authenticator_class: native
+      redirect_to_server: false     # after login, land on the "Access your server" home page
+      template_paths: [/etc/jupyterhub/templates]   # hub.extraFiles below
+    Authenticator:
+      admin_users: [admin]          # deploy.sh sets this from ADMIN_USER; sign up with that name first
+      allow_all: true               # NativeAuthenticator itself gates logins via admin approval
+    NativeAuthenticator:
+      enable_signup: true
+      open_signup: false            # new sign-ups need an admin to approve them at /hub/authorize
+      minimum_password_length: 10
+      check_common_password: true
+      allowed_failed_logins: 5      # then lock the account for seconds_before_next_try
+      seconds_before_next_try: 600
+    KubeSpawner:
+      port: 8080                    # the workspace's own nginx, not bare Jupyter
+      start_timeout: 1800           # the GPU image is ~58 GB - a first pull on a node is slow
+      http_timeout: 300
+      delete_pvc: false             # deleting a user in /hub/admin keeps their data volume
+      # Merged with runAsUser/allowPrivilegeEscalation from singleuser.uid/allowPrivilegeEscalation.
+      # Not privileged: true - that hands the pod the node's whole /dev, i.e. every GPU, whatever
+      # NVIDIA_VISIBLE_DEVICES says. Grant only what the nested dockerd needs.
+      container_security_context:
+        privileged: false
+        capabilities:
+          add: ["SYS_ADMIN", "NET_ADMIN", "SYS_RESOURCE"]
+        seccompProfile:
+          type: Unconfined
+        appArmorProfile:
+          type: Unconfined
+  extraConfig:
+    workspace-admin: |
+      # Per-user resources, set by admins on /hub/resources (the "Users & Resources" page), and applied
+      # on every server start. Developers get no choices: no start form, just Start -> their assignment.
+      # Assignments live in RESOURCES_FILE on the hub's own database volume, next to jupyterhub.sqlite.
+      import inspect
+      import json
+      import math
+      import os
+      import re
+
+      from jupyterhub import orm
+      from jupyterhub.handlers import BaseHandler
+      from kubernetes_asyncio import client as k8s_client
+      from kubernetes_asyncio import config as k8s_config
+      from kubernetes_asyncio.client.rest import ApiException
+      from nativeauthenticator.orm import UserInfo
+      from tornado import web
+
+      def _load_images():
+          """{name: {"image": reference, "gpu": bool}} - the images an admin can assign, in config.env
+          order. deploy.sh passes them from IMAGES in config.env as JSON (WORKSPACE_IMAGES);
+          WORKSPACE_IMAGE_GPU / _CPU are what older deploys set."""
+          if os.environ.get("WORKSPACE_IMAGES"):
+              return {i["name"]: {"image": i["image"], "gpu": bool(i.get("gpu"))}
+                      for i in json.loads(os.environ["WORKSPACE_IMAGES"])}
+          legacy = {}
+          for name, env, gpu in (("gpu", "WORKSPACE_IMAGE_GPU", True), ("cpu", "WORKSPACE_IMAGE_CPU", False)):
+              if os.environ.get(env):
+                  legacy[name] = {"image": os.environ[env], "gpu": gpu}
+          return legacy
+
+
+      IMAGES = _load_images()
+
+
+      def default_image(want_gpu):
+          """First configured image with (or without) GPU support - for assignments that don't name one."""
+          for name, image in IMAGES.items():
+              if image["gpu"] == want_gpu:
+                  return name
+          return next(iter(IMAGES), None)
+      RESOURCES_FILE = "/srv/jupyterhub/user-resources.json"   # hub-db-dir volume - survives hub restarts
+
+
+      def image_label(key):
+          """Shown on the admin page: name, image (without the registry), and whether it can have GPUs -
+          e.g. "gpu - ml-workspace:b36e5d8-gpu (GPU)"."""
+          image = IMAGES[key]
+          return f"{key} - {image['image'].rsplit('/', 1)[-1]}" + (" (GPU)" if image["gpu"] else "")
+      NAMESPACE = os.environ["POD_NAMESPACE"]                  # set by the chart: the namespace the hub runs in
+      NEW_USER_CPU, NEW_USER_MEMORY_GB = 4, 16                  # pre-filled on the page for unassigned users
+
+      MIN_HOME_GB = 200                 # smallest home volume (/home/<user>, /workspace, Docker data); the default
+      MIN_EXTRA_GB = 1                  # smallest extra volume
+      NEW_EXTRA_GB = 100                # pre-filled size for a new extra volume
+      # Extra volumes can't be mounted on the system or on paths the workspace already uses.
+      SYSTEM_PREFIXES = ("/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/opt/conda", "/proc", "/resources",
+                         "/root", "/run", "/sbin", "/sys", "/usr", "/var/lib/docker", "/var/run")
+
+      # GPU count per node: our own override label first, then NVIDIA GPU Feature Discovery's.
+      GPU_COUNT_LABELS = ["ml-workspace/gpu-count", "nvidia.com/gpu.count"]
+      GPU_ANNOTATION = "ml-workspace/gpus"                      # the GPUs a workspace pod was given
+
+
+      def load_resources():
+          try:
+              with open(RESOURCES_FILE) as f:
+                  return json.load(f)
+          except FileNotFoundError:
+              return {}
+
+
+      def save_resources(resources):
+          tmp = RESOURCES_FILE + ".tmp"
+          with open(tmp, "w") as f:
+              json.dump(resources, f, indent=2, sort_keys=True)
+          os.replace(tmp, RESOURCES_FILE)                       # atomic - never a half-written file
+
+
+      _api = None
+      _storage_api = None
+      _k8s_config_loaded = False
+
+
+      def _load_k8s_config():
+          global _k8s_config_loaded
+          if not _k8s_config_loaded:
+              k8s_config.load_incluster_config()
+              _k8s_config_loaded = True
+
+
+      def core_api():
+          """Kubernetes API client for the admin page (spawners use their own spawner.api)."""
+          global _api
+          if _api is None:
+              _load_k8s_config()
+              _api = k8s_client.CoreV1Api()
+          return _api
+
+
+      def storage_api():
+          global _storage_api
+          if _storage_api is None:
+              _load_k8s_config()
+              _storage_api = k8s_client.StorageV1Api()
+          return _storage_api
+
+
+      def parse_gpus(value):
+          value = str(value or "").strip().lower()
+          if value in ("", "none"):
+              return []
+          try:
+              gpus = sorted({int(g) for g in value.replace(" ", "").split(",") if g != ""})
+          except ValueError:
+              raise ValueError(f'Invalid GPUs {value!r} - use indices like "0" or "0,1", or leave empty.')
+          if any(g < 0 for g in gpus):
+              raise ValueError(f"Invalid GPUs {value!r} - indices start at 0.")
+          return gpus
+
+
+      async def cluster_nodes(api):
+          """Every node in the cluster (`kubectl get nodes`) - control-plane/master nodes included -
+          except those hidden with the label ml-workspace/hidden=true. Per node:
+            gpus           GPU count from its labels
+            ready          Ready condition
+            cordoned       `kubectl cordon`ed - nothing new may start there
+            control_plane  a master node
+            taints         scheduling taints a workspace must tolerate to run there (e.g. the masters'
+                           node-role.kubernetes.io/control-plane). Assigning the node is the admin's
+                           choice, so the hub tolerates them for that user. node.kubernetes.io/* taints
+                           are node conditions (not ready, unreachable, cordoned...) and never tolerated."""
+          nodes = {}
+          for node in (await api.list_node()).items:
+              labels = node.metadata.labels or {}
+              if labels.get("ml-workspace/hidden") == "true":
+                  continue
+              taints = [{"key": t.key, "effect": t.effect} for t in node.spec.taints or []
+                        if t.effect in ("NoSchedule", "NoExecute") and not t.key.startswith("node.kubernetes.io/")]
+              count = 0
+              for label in GPU_COUNT_LABELS:
+                  if labels.get(label, "").isdigit():
+                      count = int(labels[label])
+                      break
+              ready = [c for c in node.status.conditions or [] if c.type == "Ready"]
+              nodes[node.metadata.name] = {
+                  "gpus": count,
+                  "ready": bool(ready) and ready[0].status == "True",
+                  "cordoned": bool(node.spec.unschedulable),
+                  "control_plane": "node-role.kubernetes.io/control-plane" in labels or "node-role.kubernetes.io/master" in labels,
+                  "taints": taints,
+              }
+          return nodes
+
+
+      async def gpus_in_use(api, skip_pod=None):
+          """{node: {gpu index: [usernames]}} for every running workspace. Nothing in Kubernetes tracks
+          GPUs handed out via NVIDIA_VISIBLE_DEVICES, so the pods' annotations are the record."""
+          pods = await api.list_namespaced_pod(NAMESPACE, label_selector="component=singleuser-server")
+          used = {}
+          for pod in pods.items:
+              if pod.metadata.name == skip_pod:
+                  continue
+              node = (pod.spec.node_selector or {}).get("kubernetes.io/hostname")
+              annotations = pod.metadata.annotations or {}
+              owner = annotations.get("hub.jupyter.org/username", pod.metadata.name)
+              for gpu in parse_gpus(annotations.get(GPU_ANNOTATION)):
+                  used.setdefault(node, {}).setdefault(gpu, []).append(owner)
+          return used
+
+
+      async def pinned_node(api, pvc_name):
+          """Node a user's volume is tied to, or None. Node-local volumes (local-path, local PVs) carry a
+          required hostname nodeAffinity on their PV and can only be mounted there; network volumes (NFS,
+          Ceph, Longhorn) carry none, so the user may run on any node."""
+          try:
+              pvc = await api.read_namespaced_persistent_volume_claim(pvc_name, NAMESPACE)
+          except ApiException as e:
+              if e.status == 404:
+                  return None           # never started - the volume is created wherever they first run
+              raise
+          if not pvc.spec.volume_name:
+              return None
+          pv = await api.read_persistent_volume(pvc.spec.volume_name)
+          required = pv.spec.node_affinity.required if pv.spec.node_affinity else None
+          for term in (required.node_selector_terms or []) if required else []:
+              for expr in term.match_expressions or []:
+                  if expr.key == "kubernetes.io/hostname" and expr.operator == "In" and len(expr.values) == 1:
+                      return expr.values[0]
+          return None
+
+
+      def is_node_local(provisioner):
+          """Provisioners whose volumes live on one node's disk - the pod must run on that node."""
+          provisioner = provisioner or ""
+          return (provisioner in ("rancher.io/local-path", "kubernetes.io/no-provisioner")
+                  or "local-path" in provisioner or provisioner.endswith("/local"))
+
+
+      async def storage_classes():
+          """{name: {"expandable", "node_local", "default"}} for every StorageClass in the cluster."""
+          classes = {}
+          for sc in (await storage_api().list_storage_class()).items:
+              annotations = sc.metadata.annotations or {}
+              classes[sc.metadata.name] = {
+                  "expandable": bool(sc.allow_volume_expansion),
+                  "node_local": is_node_local(sc.provisioner),
+                  "default": annotations.get("storageclass.kubernetes.io/is-default-class") == "true",
+              }
+          return classes
+
+
+      def size_gb(quantity):
+          """Kubernetes storage quantity ("200Gi", "500G", "1Ti") -> whole GB (GiB), rounded up."""
+          units = {"": 1, "k": 10**3, "M": 10**6, "G": 10**9, "T": 10**12, "P": 10**15,
+                   "Ki": 2**10, "Mi": 2**20, "Gi": 2**30, "Ti": 2**40, "Pi": 2**50}
+          match = re.fullmatch(r"([0-9.]+)\s*(Ki|Mi|Gi|Ti|Pi|k|M|G|T|P)?", str(quantity or "").strip())
+          if not match:
+              return 0
+          return math.ceil(float(match.group(1)) * units[match.group(2) or ""] / 2**30)
+
+
+      async def read_pvc(api, name):
+          try:
+              return await api.read_namespaced_persistent_volume_claim(name, NAMESPACE)
+          except ApiException as e:
+              if e.status == 404:
+                  return None
+              raise
+
+
+      async def grow_pvc(api, name, new_gb, classes):
+          """Resize an existing volume to new_gb. Returns a note for the admin; raises ValueError when it
+          can't be done. A volume that doesn't exist yet needs nothing - it's created at the new size."""
+          pvc = await read_pvc(api, name)
+          if pvc is None:
+              return ""
+          current = size_gb((pvc.spec.resources.requests or {}).get("storage"))
+          if new_gb == current:
+              return ""
+          if new_gb < current:
+              raise ValueError(f"Volumes can't shrink - {name} is already {current} GB.")
+          sc = pvc.spec.storage_class_name or ""
+          info = classes.get(sc, {})
+          if not info.get("expandable"):
+              raise ValueError(
+                  f"Storage class {sc or '(default)'} doesn't support resizing, so {name} stays at {current} GB."
+                  + (" Node-local storage doesn't enforce sizes anyway - the volume can already use the node's free disk."
+                     if info.get("node_local") else ""))
+          await api.patch_namespaced_persistent_volume_claim(
+              name, NAMESPACE, {"spec": {"resources": {"requests": {"storage": f"{new_gb}Gi"}}}})
+          return f" Resized {name} from {current} to {new_gb} GB."
+
+
+      def extra_pvc_name(home_pvc_name, slug):
+          return f"{home_pvc_name}-{slug}"
+
+
+      def check_mount(username, mount, volumes):
+          """Normalised mount path for a new extra volume, or ValueError."""
+          mount = "/" + mount.strip().strip("/")
+          if ".." in mount.split("/") or not re.fullmatch(r"/[A-Za-z0-9._/-]+", mount):
+              raise ValueError(f"Invalid mount path {mount!r} - use something like /data or /mnt/datasets.")
+          reserved = {"/home", f"/home/{username}", "/workspace", "/tmp", "/var", "/opt", "/srv", "/mnt"}
+          if mount in reserved or any(mount == p or mount.startswith(p + "/") for p in SYSTEM_PREFIXES):
+              raise ValueError(f"{mount} is used by the system or the workspace - pick e.g. /data or /mnt/<name>.")
+          for v in volumes:
+              if mount == v["mount"] or mount.startswith(v["mount"] + "/") or v["mount"].startswith(mount + "/"):
+                  raise ValueError(f"{mount} overlaps the extra volume at {v['mount']}.")
+          return mount
+
+
+      def new_slug(mount, volumes):
+          base = re.sub(r"[^a-z0-9]+", "-", mount.lower()).strip("-")[:40].strip("-") or "data"
+          taken = {v["slug"] for v in volumes}
+          slug, n = base, 2
+          while slug in taken:
+              slug, n = f"{base}-{n}", n + 1
+          return slug
+
+
+      async def attach_extra_volumes(spawner, volumes):
+          """Create missing extra volumes and add them to this start's pod."""
+          # The chart's own volumes/mounts, captured once: this spawner object is reused for every start,
+          # so adding to spawner.volumes directly would pile up duplicates. KubeSpawner takes either a
+          # list or a dict keyed by name (z2jh passes dicts) - copy whichever it is; list() on a dict
+          # would keep only its keys.
+          if not hasattr(spawner, "_ws_base_volumes"):
+              spawner._ws_base_volumes = copy_volume_spec(spawner.volumes)
+              spawner._ws_base_volume_mounts = copy_volume_spec(spawner.volume_mounts)
+          extra_volumes, extra_mounts = [], []
+          for v in volumes:
+              name = extra_pvc_name(spawner.pvc_name, v["slug"])
+              if await read_pvc(spawner.api, name) is None:
+                  await spawner.api.create_namespaced_persistent_volume_claim(NAMESPACE, {
+                      "apiVersion": "v1", "kind": "PersistentVolumeClaim",
+                      "metadata": {"name": name,
+                                   "labels": {"component": "ml-workspace-extra-volume"},
+                                   "annotations": {"hub.jupyter.org/username": spawner.user.name,
+                                                   "ml-workspace/mount": v["mount"]}},
+                      "spec": {"accessModes": ["ReadWriteOnce"], "storageClassName": v["class"],
+                               "resources": {"requests": {"storage": f"{int(v['size_gb'])}Gi"}}},
+                  })
+                  spawner.log.info("Created extra volume %s (%s, %s GB) for %s",
+                                   name, v["class"], v["size_gb"], spawner.user.name)
+              extra_volumes.append({"name": "extra-" + v["slug"], "persistentVolumeClaim": {"claimName": name}})
+              extra_mounts.append({"name": "extra-" + v["slug"], "mountPath": v["mount"]})
+          spawner.volumes = add_volume_specs(spawner._ws_base_volumes, extra_volumes)
+          spawner.volume_mounts = add_volume_specs(spawner._ws_base_volume_mounts, extra_mounts)
+
+
+      def copy_volume_spec(spec):
+          return dict(spec) if isinstance(spec, dict) else list(spec)
+
+
+      def add_volume_specs(base, extras, key=lambda item: item["name"]):
+          """base (list, or dict keyed by name - KubeSpawner takes either for volumes, mounts and
+          tolerations) plus extras, in the same shape."""
+          if isinstance(base, dict):
+              return {**base, **{key(item): item for item in extras}}
+          return list(base) + extras
+
+
+      # ---------------------------------------------------------------------------------------------
+      # Server start: apply the user's assignment, refuse starts that can't work.
+
+      async def apply_assigned_resources(spawner):
+          # Drop start-form choices JupyterHub saved from earlier starts (e.g. {"profile": "ml-workspace"}
+          # from the old self-service form) - there's no form or profile any more, and KubeSpawner fails
+          # the start with "No such profile" if it's handed one. Resources come only from the admin.
+          spawner.user_options = {}
+          res = load_resources().get(spawner.user.name)
+          if not res:
+              raise ValueError("No resources are assigned to your account yet - ask an admin.")
+          gpus = parse_gpus(res.get("gpus"))
+          image = res.get("image") or default_image(bool(gpus))
+          if image not in IMAGES:
+              raise ValueError(f"Your assigned image {image!r} isn't configured on this hub - ask an admin.")
+          if gpus and not IMAGES[image]["gpu"]:
+              raise ValueError(f"You're assigned GPUs with the image {image!r}, which has no GPU support - ask an admin.")
+
+          storage = res.get("storage") or {}
+          volumes = res.get("volumes") or []
+          # Node-local volumes (home or extra) only mount on the node holding them.
+          pins = {}
+          home = await pinned_node(spawner.api, spawner.pvc_name)
+          if home:
+              pins[home] = "your home volume"
+          for v in volumes:
+              pinned = await pinned_node(spawner.api, extra_pvc_name(spawner.pvc_name, v["slug"]))
+              if pinned:
+                  pins.setdefault(pinned, f"your volume at {v['mount']}")
+          if len(pins) > 1:
+              raise ValueError("Your volumes are on different nodes ("
+                               + ", ".join(f"{what} on {n}" for n, what in pins.items()) + ") - ask an admin.")
+          pinned = next(iter(pins), None)
+          node = res.get("node") or pinned
+          if pinned and node != pinned:
+              raise ValueError(f"Your files ({pins[pinned]}) are stored on {pinned}, but you're assigned {node} - ask an admin.")
+          if gpus and not node:
+              raise ValueError("You're assigned GPUs without a node - ask an admin.")
+          tolerations = []
+          if node:
+              nodes = await cluster_nodes(spawner.api)
+              if node not in nodes:
+                  raise ValueError(f"Your node {node} isn't in the cluster any more - ask an admin.")
+              if not nodes[node]["ready"] or nodes[node]["cordoned"]:
+                  raise ValueError(f"Your node {node} isn't available right now - try later or ask an admin.")
+              tolerations = [{"key": t["key"], "operator": "Exists", "effect": t["effect"]} for t in nodes[node]["taints"]]
+              missing = [g for g in gpus if g >= nodes[node]["gpus"]]
+              if missing:
+                  raise ValueError(f"{node} has {nodes[node]['gpus']} GPUs; your GPU {missing} doesn't exist - ask an admin.")
+          if gpus:
+              # GPUs may be shared (an admin's choice): users then take turns on compute and share the
+              # GPU's memory with no per-user limit. Just record who else is on it.
+              taken = (await gpus_in_use(spawner.api, skip_pod=spawner.pod_name)).get(node, {})
+              shared = {g: taken[g] for g in gpus if g in taken}
+              if shared:
+                  spawner.log.info("%s shares GPUs on %s: %s", spawner.user.name, node, shared)
+
+          gpu_list = ",".join(map(str, gpus))
+          spawner.image = IMAGES[image]["image"]
+          spawner.cpu_guarantee = spawner.cpu_limit = float(res["cpu"])
+          spawner.mem_guarantee = spawner.mem_limit = f"{int(res['memory_gb'])}G"
+          spawner.node_selector = {"kubernetes.io/hostname": node} if node else {}
+          # The chart's own tolerations, captured once (this spawner is reused for every start), plus the
+          # assigned node's taints - e.g. a control-plane node chosen by the admin.
+          if not hasattr(spawner, "_ws_base_tolerations"):
+              spawner._ws_base_tolerations = copy_volume_spec(spawner.tolerations)
+          spawner.tolerations = add_volume_specs(spawner._ws_base_tolerations, tolerations,
+                                                 key=lambda t: f"ws-{t['key']}-{t['effect']}")
+          spawner.extra_annotations = {**spawner.extra_annotations, GPU_ANNOTATION: gpu_list or "none"}
+          # "void", not unset, for no GPUs: the GPU image bakes in NVIDIA_VISIBLE_DEVICES=all, so leaving
+          # it out would hand the workspace every GPU on the node.
+          spawner.environment = {**spawner.environment, "NVIDIA_VISIBLE_DEVICES": gpu_list or "void"}
+          # Home volume class and size are only used when it's created (first start); later resizes are
+          # done on the existing volume from the admin page.
+          spawner.storage_capacity = f"{int(storage.get('size_gb') or MIN_HOME_GB)}Gi"
+          if storage.get("class"):
+              spawner.storage_class = storage["class"]
+          await attach_extra_volumes(spawner, volumes)
+          spawner.log.info("Resources for %s: image=%s node=%s gpus=%s cpu=%s memory=%sG extra volumes=%s",
+                           spawner.user.name, image, node, gpu_list or "none", res["cpu"], res["memory_gb"],
+                           [v["mount"] for v in volumes] or "none")
+
+
+      # ---------------------------------------------------------------------------------------------
+      # Admin page: /hub/resources
+
+      async def validate_assignment(api, username, pvc_name, node, gpus, cpu, memory_gb, image, resources,
+                                    volumes=()):
+          """Returns (assignment to store, note for the admin), or raises ValueError with a message."""
+          if cpu <= 0 or memory_gb <= 0:
+              raise ValueError("CPU and RAM must be at least 1.")
+          if image not in IMAGES:
+              raise ValueError(f"Unknown image {image!r}.")
+          if gpus and not IMAGES[image]["gpu"]:
+              raise ValueError(f"The image {image!r} has no GPU support - pick a GPU image or remove the GPUs.")
+          if gpus and not node:
+              raise ValueError("Pick a node for the GPUs.")
+          nodes = await cluster_nodes(api)
+          if node and node not in nodes:
+              raise ValueError(f"Node {node} isn't in the cluster (or is hidden with ml-workspace/hidden=true).")
+          missing = [g for g in gpus if g >= nodes.get(node, {}).get("gpus", 0)]
+          if missing:
+              raise ValueError(f"{node} has {nodes[node]['gpus']} GPUs (0-{nodes[node]['gpus'] - 1}); GPU {missing} doesn't exist.")
+          # GPUs may be assigned to several users - point it out, since they'll share its memory.
+          sharing = {}
+          for other, res in resources.items():
+              if other != username and res.get("node") == node:
+                  for g in set(gpus) & set(parse_gpus(res.get("gpus"))):
+                      sharing.setdefault(g, []).append(other)
+          note = ""
+          info = nodes.get(node, {})
+          if info.get("control_plane"):
+              note += f" {node} is a control-plane node: the workspace will run alongside the cluster's own services."
+          if node and (not info.get("ready") or info.get("cordoned")):
+              note += f" {node} is {'cordoned' if info.get('cordoned') else 'not ready'} - the server can't start until it's available."
+          if sharing:
+              note += " Shared GPU: " + "; ".join(
+                  f"GPU {g} with {', '.join(sorted(users))}" for g, users in sorted(sharing.items())
+              ) + " - they take turns on compute and share its memory, with no per-user memory limit."
+          if pvc_name:
+              home = await pinned_node(api, pvc_name)
+              if home and node != home:
+                  raise ValueError(f"{username}'s files are stored on {home} (node-local storage) - assign {home}.")
+              for v in volumes:
+                  pinned = await pinned_node(api, extra_pvc_name(pvc_name, v["slug"]))
+                  if pinned and node != pinned:
+                      raise ValueError(f"{username}'s volume at {v['mount']} is stored on {pinned} (node-local storage) - assign {pinned}.")
+          return {"node": node, "gpus": ",".join(map(str, gpus)), "cpu": cpu, "memory_gb": memory_gb,
+                  "image": image}, note
+
+
+      async def plan_home_storage(api, pvc_name, new_class, new_gb, classes):
+          """Home volume settings to store (+ note). Class only matters until the volume exists; after
+          that it can't change, and size can only grow (when the class supports resizing)."""
+          if new_gb < MIN_HOME_GB:
+              raise ValueError(f"The home volume must be at least {MIN_HOME_GB} GB.")
+          pvc = await read_pvc(api, pvc_name) if pvc_name else None
+          if pvc is None:
+              if new_class and new_class not in classes:
+                  raise ValueError(f"Storage class {new_class} doesn't exist.")
+              return {"class": new_class or "", "size_gb": new_gb}, ""
+          current_class = pvc.spec.storage_class_name or ""
+          if new_class and new_class != current_class:
+              raise ValueError(f"The home volume already exists on {current_class or 'the default class'}; "
+                               "a volume's storage class can't be changed.")
+          note = await grow_pvc(api, pvc_name, new_gb, classes)
+          return {"class": current_class, "size_gb": new_gb}, note
+
+
+      class ResourcesHandler(BaseHandler):
+          """Users & Resources: approve/reject sign-ups, assign per-user resources, reset passwords."""
+
+          def _require_admin(self):
+              if not self.current_user.admin:
+                  raise web.HTTPError(403)
+
+          def _pvc_name(self, username):
+              user = self.find_user(username)
+              return user.spawner.pvc_name if user else None   # no hub user yet = never started = no volume
+
+          @web.authenticated
+          async def get(self):
+              self._require_admin()
+              await self._render()
+
+          @web.authenticated
+          async def post(self):
+              self._require_admin()
+              action = self.get_body_argument("action")
+              username = self.get_body_argument("username")
+              message = error = None
+              try:
+                  if action in ("approve", "revoke"):
+                      info = UserInfo.find(self.db, username)
+                      if info is None:
+                          raise ValueError(f"{username} didn't sign up through the sign-up page.")
+                      info.is_authorized = action == "approve"
+                      self.db.commit()
+                      message = f"{username} {'approved' if info.is_authorized else 'can no longer log in'}."
+                  elif action == "reject":
+                      info = UserInfo.find(self.db, username)
+                      if info is not None and not info.is_authorized:
+                          self.db.delete(info)
+                          self.db.commit()
+                      user = self.find_user(username)
+                      if user is not None and not user.admin and not user.spawner.active:
+                          self.users.delete(user)
+                      resources = load_resources()
+                      if resources.pop(username, None) is not None:
+                          save_resources(resources)
+                      message = f"Sign-up of {username} rejected and removed."
+                  elif action == "save":
+                      resources = load_resources()
+                      old = resources.get(username) or {}
+                      pvc_name = self._pvc_name(username)
+                      assignment, note = await validate_assignment(
+                          core_api(), username, pvc_name,
+                          node=self.get_body_argument("node", "").strip(),
+                          gpus=parse_gpus(self.get_body_argument("gpus", "")),
+                          cpu=int(float(self.get_body_argument("cpu", "0") or 0)),
+                          memory_gb=int(float(self.get_body_argument("memory_gb", "0") or 0)),
+                          image=self.get_body_argument("image", default_image(False) or ""),
+                          resources=resources, volumes=old.get("volumes", []))
+                      storage, storage_note = await plan_home_storage(
+                          core_api(), pvc_name,
+                          # absent once the home volume exists - the page then shows its class read-only
+                          new_class=self.get_body_argument("storage_class", "").strip(),
+                          new_gb=int(float(self.get_body_argument("storage_gb", MIN_HOME_GB) or 0)),
+                          classes=await storage_classes())
+                      assignment["storage"] = storage
+                      assignment["volumes"] = old.get("volumes", [])
+                      note += storage_note
+                      resources[username] = assignment
+                      save_resources(resources)
+                      user = self.find_user(username)
+                      running = user is not None and user.spawner.active
+                      message = f"Saved {username}'s resources." + note + (
+                          " They apply when the server is next started - it's running now." if running else "")
+                  elif action in ("add_volume", "resize_volume", "remove_volume"):
+                      resources = load_resources()
+                      res = resources.get(username)
+                      if not res:
+                          raise ValueError("Assign resources first, then add volumes.")
+                      volumes = res.setdefault("volumes", [])
+                      pvc_name = self._pvc_name(username)
+                      if action == "add_volume":
+                          classes = await storage_classes()
+                          sc = self.get_body_argument("volume_class", "").strip()
+                          if sc not in classes:
+                              raise ValueError("Pick a storage class for the new volume.")
+                          gb = int(float(self.get_body_argument("volume_gb", "0") or 0))
+                          if gb < MIN_EXTRA_GB:
+                              raise ValueError(f"A volume must be at least {MIN_EXTRA_GB} GB.")
+                          mount = check_mount(username, self.get_body_argument("volume_mount", ""), volumes)
+                          volumes.append({"slug": new_slug(mount, volumes), "mount": mount, "class": sc, "size_gb": gb})
+                          message = (f"Added a {gb} GB {sc} volume at {mount} for {username}. "
+                                     "It's created and mounted when their server next starts.")
+                      else:
+                          slug = self.get_body_argument("slug")
+                          volume = next((v for v in volumes if v["slug"] == slug), None)
+                          if volume is None:
+                              raise ValueError("That volume no longer exists - reload the page.")
+                          name = extra_pvc_name(pvc_name, slug) if pvc_name else None
+                          if action == "resize_volume":
+                              gb = int(float(self.get_body_argument("volume_gb", "0") or 0))
+                              if gb < MIN_EXTRA_GB:
+                                  raise ValueError(f"A volume must be at least {MIN_EXTRA_GB} GB.")
+                              note = await grow_pvc(core_api(), name, gb, await storage_classes()) if name else ""
+                              volume["size_gb"] = gb
+                              message = f"{volume['mount']} for {username} set to {gb} GB." + note
+                          else:
+                              volumes.remove(volume)
+                              exists = name is not None and await read_pvc(core_api(), name) is not None
+                              message = f"{volume['mount']} won't be mounted for {username} from their next server start." + (
+                                  f" Its data is kept in volume {name} - to delete it for good: "
+                                  f"kubectl -n {NAMESPACE} delete pvc {name}" if exists else "")
+                      save_resources(resources)
+                  elif action == "clear":
+                      resources = load_resources()
+                      resources.pop(username, None)
+                      save_resources(resources)
+                      message = f"Removed {username}'s resources - they can't start a server until you assign some."
+                  else:
+                      raise web.HTTPError(400, f"Unknown action {action!r}")
+              except ValueError as e:
+                  error = f"{username}: {e}"
+              await self._render(message=message, error=error)
+
+          async def _render(self, message=None, error=None):
+              api = core_api()
+              try:
+                  nodes = await cluster_nodes(api)
+                  in_use = await gpus_in_use(api)
+                  pvcs = {p.metadata.name: p for p in (await api.list_namespaced_persistent_volume_claim(NAMESPACE)).items}
+                  classes = await storage_classes()
+              except Exception as e:                              # still show the page if the API is down
+                  self.log.error("Users & Resources: Kubernetes API error: %s", e)
+                  nodes, in_use, pvcs, classes = {}, {}, {}, {}
+                  error = error or f"Couldn't read from Kubernetes ({e}); node, GPU and storage lists are empty."
+
+              def volume_state(pvc, stored_class, stored_gb):
+                  if pvc is None:
+                      return {"exists": False, "phase": None, "class": stored_class or "", "size_gb": stored_gb}
+                  return {"exists": True, "phase": pvc.status.phase, "class": pvc.spec.storage_class_name or "",
+                          "size_gb": size_gb((pvc.spec.resources.requests or {}).get("storage"))}
+              resources = load_resources()
+
+              infos = {i.username: i for i in self.db.query(UserInfo).all()}
+              hub_users = {u.name: u for u in self.db.query(orm.User).all()}
+              rows = []
+              for name in sorted(set(infos) | set(hub_users)):
+                  user = self.find_user(name) if name in hub_users else None
+                  info = infos.get(name)
+                  res = resources.get(name)
+                  pvc_name = user.spawner.pvc_name if user else None
+                  stored_home = (res or {}).get("storage") or {}
+                  home = volume_state(pvcs.get(pvc_name) if pvc_name else None,
+                                      stored_home.get("class"), int(stored_home.get("size_gb") or MIN_HOME_GB))
+                  volumes = [{**v, **volume_state(pvcs.get(extra_pvc_name(pvc_name, v["slug"])) if pvc_name else None,
+                                                  v["class"], int(v["size_gb"]))}
+                             for v in (res or {}).get("volumes", [])]
+                  rows.append({
+                      "name": name,
+                      "admin": bool(user and user.admin),
+                      # created by an admin rather than through sign-up -> no approval needed
+                      "approved": info.is_authorized if info is not None else True,
+                      "signed_up": info is not None,
+                      "running": bool(user and user.spawner.active),
+                      "assigned": res is not None,
+                      "res": res or {"node": "", "gpus": "", "cpu": NEW_USER_CPU,
+                                     "memory_gb": NEW_USER_MEMORY_GB, "image": default_image(False) or ""},
+                      "home": home,
+                      "volumes": volumes,
+                  })
+              # pending sign-ups first - they're what an admin comes here for
+              rows.sort(key=lambda r: (r["approved"], r["name"]))
+
+              assigned_gpus = {}
+              for name, res in resources.items():
+                  for g in parse_gpus(res.get("gpus")):
+                      assigned_gpus.setdefault(res.get("node"), {}).setdefault(g, []).append(name)
+              gpu_nodes = [{
+                  "name": name, "ready": info["ready"],
+                  "gpus": [{"index": g, "assigned": sorted(assigned_gpus.get(name, {}).get(g, [])),
+                            "running": sorted(in_use.get(name, {}).get(g, []))} for g in range(info["gpus"])],
+              } for name, info in sorted(nodes.items()) if info["gpus"]]
+
+              html = self.render_template(
+                  "resources.html", rows=rows, nodes=sorted(nodes.items()), gpu_nodes=gpu_nodes,
+                  images=[(key, image_label(key)) for key in IMAGES], message=message, error=error,
+                  classes=sorted(classes.items()), class_info=classes,
+                  default_class=next((n for n, c in classes.items() if c["default"]), ""),
+                  min_home_gb=MIN_HOME_GB, min_extra_gb=MIN_EXTRA_GB, new_extra_gb=NEW_EXTRA_GB,
+                  xsrf=self.xsrf_token.decode("ascii"))
+              if inspect.isawaitable(html):
+                  html = await html
+              self.finish(html)
+
+
+      c.JupyterHub.extra_handlers = [(r"/resources", ResourcesHandler)]
+      c.KubeSpawner.profile_list = []                   # no start form - resources come from the admin
+      c.KubeSpawner.pre_spawn_hook = apply_assigned_resources
+  extraFiles:
+    # nav bar: developers get Home + Change password; admins also Users & Resources, Admin, Token
+    template-page:
+      mountPath: /etc/jupyterhub/templates/page.html
+      stringData: |
+        {% extends "templates/page.html" %}
+        {# Developers only get Home and Change password; admins also get Users & Resources, Admin, Token. #}
+        {% block nav_bar_left_items %}
+          <li class="nav-item"><a class="nav-link" href="{{ base_url }}home">Home</a></li>
+          {% if user and user.admin %}
+            <li class="nav-item"><a class="nav-link" href="{{ base_url }}resources">Users &amp; Resources</a></li>
+            <li class="nav-item"><a class="nav-link" href="{{ base_url }}admin">Admin</a></li>
+            <li class="nav-item"><a class="nav-link" href="{{ base_url }}token">Token</a></li>
+          {% endif %}
+          {% if user %}
+            <li class="nav-item"><a class="nav-link" href="{{ base_url }}change-password">Change password</a></li>
+          {% endif %}
+        {% endblock %}
+    # developers' "Access your server" page: Start/Stop + JupyterLab / Desktop / VS Code tiles
+    template-home:
+      mountPath: /etc/jupyterhub/templates/home.html
+      stringData: |
+        {% extends "templates/home.html" %}
+        {# "Access your server": Start/Stop plus the three tools, each opened in its own tab. #}
+        {% block main %}
+        {% set tools = [
+          ("JupyterLab", "lab", "Notebooks, terminal and files"),
+          ("Desktop (VNC)", "tools/vnc/", "Full Linux desktop in the browser"),
+          ("VS Code", "tools/vscode/", "Code editor in the browser"),
+        ] %}
+        <div class="container" style="max-width: 960px">
+          <h2 class="mb-1">Access your server</h2>
+          {% if default_server.pending %}
+            <meta http-equiv="refresh" content="5">
+            <p class="text-muted">Your server is {{ "starting" if default_server.pending == "spawn" else "stopping" }} &hellip; this page refreshes by itself.</p>
+          {% elif default_server.ready %}
+            <p class="text-muted">Your server is running.</p>
+          {% else %}
+            <p class="text-muted">Your server is stopped. Start it to open JupyterLab, the desktop or VS Code.</p>
+          {% endif %}
+
+          <div class="mb-4">
+            {% if default_server.ready %}
+              <button id="ws-stop" class="btn btn-outline-danger">Stop My Server</button>
+            {% elif not default_server.pending %}
+              <a class="btn btn-primary btn-lg" href="{{ base_url }}spawn/{{ user.escaped_name }}?next={{ base_url }}home">Start My Server</a>
+            {% endif %}
+          </div>
+
+          <div class="row g-3">
+            {% for title, path, description in tools %}
+            <div class="col-md-4">
+              {% if default_server.ready %}
+                <a class="card h-100 text-decoration-none" href="{{ user.url }}{{ path }}" target="_blank" rel="noopener">
+              {% else %}
+                <div class="card h-100 opacity-50" title="Start your server first">
+              {% endif %}
+                  <div class="card-body">
+                    <h5 class="card-title mb-1">{{ title }}</h5>
+                    <p class="card-text text-muted small mb-0">{{ description }}</p>
+                  </div>
+              {% if default_server.ready %}</a>{% else %}</div>{% endif %}
+            </div>
+            {% endfor %}
+          </div>
+        </div>
+        {% endblock %}
+
+        {% block script %}
+        {{ super() }}
+        <script>
+          (function () {
+            var stop = document.getElementById("ws-stop");
+            if (!stop) return;
+            stop.addEventListener("click", function () {
+              stop.disabled = true;
+              stop.textContent = "Stopping…";
+              var m = document.cookie.match(/(?:^|; )_xsrf=([^;]*)/);
+              var xsrf = (window.jhdata && window.jhdata.xsrf_token) || (m ? decodeURIComponent(m[1]) : "");
+              fetch("{{ base_url }}api/users/{{ user.escaped_name }}/server", {
+                method: "DELETE", headers: { "X-XSRFToken": xsrf }, credentials: "same-origin",
+              }).finally(function () { window.location.reload(); });
+            });
+          })();
+        </script>
+        {% endblock %}
+    # admins' Users & Resources page (served by ResourcesHandler in workspace-admin)
+    template-resources:
+      mountPath: /etc/jupyterhub/templates/resources.html
+      stringData: |
+        {% extends "page.html" %}
+        {% macro class_label(name, sc) -%}
+          {{ name }}{% if sc.default %} (default){% endif %}{% if sc.node_local %} &middot; node-local{% endif %}{% if sc.expandable %} &middot; resizable{% endif %}
+        {%- endmacro %}
+        {% macro volume_status(v) -%}
+          {% if not v.exists %}<span class="text-muted">created at next start</span>
+          {% elif v.phase != "Bound" %}<span class="badge text-bg-warning">{{ v.phase }}</span>
+          {% endif %}
+        {%- endmacro %}
+        {% macro stepper(form_id, name, value, min=1, step=1) %}
+          <div class="input-group input-group-sm flex-nowrap" style="width: 8.5em">
+            <button type="button" class="btn btn-outline-secondary" onclick="this.nextElementSibling.stepDown()" aria-label="Decrease">&minus;</button>
+            <input form="{{ form_id }}" type="number" name="{{ name }}" min="{{ min }}" step="{{ step }}" value="{{ value }}" class="form-control text-center" required>
+            <button type="button" class="btn btn-outline-secondary" onclick="this.previousElementSibling.stepUp()" aria-label="Increase">+</button>
+          </div>
+        {% endmacro %}
+        {% block main %}
+        <div class="container-fluid px-4">
+          <h2 class="mb-1">Users &amp; Resources</h2>
+          <p class="text-muted">Approve sign-ups, give each developer their server's resources, reset passwords.
+            Resource changes apply the next time that user's server starts. Users without resources can't start a server.
+            Storage: the home volume's class is set before the user's first start; volumes can grow (if their class supports it) but never shrink;
+            extra volumes can be added any time and appear at the next start.</p>
+
+          {% if message %}<div class="alert alert-success">{{ message }}</div>{% endif %}
+          {% if error %}<div class="alert alert-danger">{{ error }}</div>{% endif %}
+
+          {% if gpu_nodes %}
+          <h5 class="mt-4">GPUs</h5>
+          <table class="table table-sm w-auto">
+            {% for n in gpu_nodes %}
+            <tr>
+              <th class="pe-3 fw-normal">{{ n.name }}{% if not n.ready %} <span class="badge text-bg-warning">not ready</span>{% endif %}</th>
+              <td>
+                {% for g in n.gpus %}
+                  {% set people = (g.assigned + g.running) | unique | list %}
+                  <span class="badge me-1 {% if g.running %}text-bg-success{% elif g.assigned %}text-bg-secondary{% else %}text-bg-light border{% endif %}"
+                        title="{% if g.running %}in use by {{ g.running | join(', ') }}{% endif %}{% if g.running and g.assigned %} &middot; {% endif %}{% if g.assigned %}assigned to {{ g.assigned | join(', ') }}{% endif %}{% if not people %}free{% endif %}">
+                    GPU {{ g.index }}{% if people %}: {{ people | join(", ") }}{% endif %}{% if people | length > 1 %} (shared){% endif %}
+                  </span>
+                {% endfor %}
+              </td>
+            </tr>
+            {% endfor %}
+          </table>
+          <p class="small text-muted">Green: in use by a running server &middot; grey: assigned, server stopped &middot; white: free.
+            A GPU can be assigned to several users: they take turns on it and share its memory, with no per-user memory limit.</p>
+          {% endif %}
+
+          <h5 class="mt-4">Users</h5>
+          <div class="table-responsive">
+          <table class="table align-middle">
+            <thead>
+              <tr><th>User</th><th>Login</th><th>Node</th><th>GPUs</th><th>CPU cores</th><th>RAM (GB)</th><th>Image</th><th></th></tr>
+            </thead>
+            <tbody>
+            {% for r in rows %}
+              {% set ri = loop.index %}
+              {% set f = "res-" ~ ri %}
+              {% set a = "acc-" ~ ri %}
+              <tr{% if not r.approved %} class="table-warning"{% endif %}>
+                <td class="text-nowrap">
+                  {{ r.name }}
+                  {% if r.admin %}<span class="badge text-bg-info">admin</span>{% endif %}
+                  {% if r.running %}<span class="badge text-bg-success">running</span>{% endif %}
+                  {% if r.approved and not r.assigned %}<span class="badge text-bg-warning">no resources</span>{% endif %}
+                </td>
+                <td class="text-nowrap">
+                  <form id="{{ a }}" method="post">
+                    <input type="hidden" name="_xsrf" value="{{ xsrf }}">
+                    <input type="hidden" name="username" value="{{ r.name }}">
+                  </form>
+                  {% if not r.approved %}
+                    <button form="{{ a }}" name="action" value="approve" class="btn btn-success btn-sm">Approve</button>
+                    <button form="{{ a }}" name="action" value="reject" class="btn btn-outline-danger btn-sm"
+                            onclick="return confirm('Reject and delete the sign-up of {{ r.name }}?')">Reject</button>
+                  {% elif r.signed_up and not r.admin %}
+                    <span class="text-success">approved</span>
+                    <button form="{{ a }}" name="action" value="revoke" class="btn btn-link btn-sm text-danger"
+                            onclick="return confirm('Stop {{ r.name }} from logging in?')">Revoke</button>
+                  {% else %}
+                    <span class="text-success">approved</span>
+                  {% endif %}
+                </td>
+                <td>
+                  <select form="{{ f }}" name="node" class="form-select form-select-sm" style="min-width: 11em">
+                    <option value="" {% if not r.res.node %}selected{% endif %}>(any node)</option>
+                    {% for name, info in nodes %}
+                      <option value="{{ name }}" {% if r.res.node == name %}selected{% endif %}>
+                        {{ name }} &ndash; {{ info.gpus }} GPU{{ "s" if info.gpus != 1 }}{% if info.control_plane %} (control-plane){% endif %}{% if info.cordoned %} (cordoned){% elif not info.ready %} (not ready){% endif %}
+                      </option>
+                    {% endfor %}
+                  </select>
+                </td>
+                <td><input form="{{ f }}" name="gpus" value="{{ r.res.gpus }}" placeholder="none" class="form-control form-control-sm" style="width: 7em" title='GPU indices on that node, e.g. 0 or 0,1 - empty for none'></td>
+                <td>{{ stepper(f, "cpu", r.res.cpu) }}</td>
+                <td>{{ stepper(f, "memory_gb", r.res.memory_gb) }}</td>
+                <td>
+                  <select form="{{ f }}" name="image" class="form-select form-select-sm">
+                    {% for key, label in images %}<option value="{{ key }}" {% if r.res.image == key %}selected{% endif %}>{{ label }}</option>{% endfor %}
+                  </select>
+                </td>
+                <td class="text-nowrap">
+                  <form id="{{ f }}" method="post">
+                    <input type="hidden" name="_xsrf" value="{{ xsrf }}">
+                    <input type="hidden" name="username" value="{{ r.name }}">
+                  </form>
+                  <button form="{{ f }}" name="action" value="save" class="btn btn-primary btn-sm">Save</button>
+                  {% if r.assigned %}<button form="{{ f }}" name="action" value="clear" class="btn btn-outline-secondary btn-sm" formnovalidate>Clear</button>{% endif %}
+                  {% if r.signed_up %}<a class="btn btn-outline-secondary btn-sm" href="{{ base_url }}change-password/{{ r.name }}">Password</a>{% endif %}
+                </td>
+              </tr>
+              {# Storage: the home volume (saved with the row's Save button) and any extra volumes. #}
+              <tr class="small{% if not r.approved %} table-warning{% endif %}">
+                <td class="border-top-0"></td>
+                <td colspan="7" class="border-top-0 pt-0">
+                  <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+                    <span class="fw-semibold" style="width: 7.5em">Home volume</span>
+                    {% if r.home.exists %}
+                      <span class="badge text-bg-light border" title="A volume's storage class can't change once it exists">{{ r.home.class or default_class or "default" }}</span>
+                    {% else %}
+                      <select form="{{ f }}" name="storage_class" class="form-select form-select-sm w-auto" title="Used when the volume is created, at the user's first start">
+                        <option value="" {% if not r.home.class %}selected{% endif %}>cluster default{% if default_class %} ({{ default_class }}){% endif %}</option>
+                        {% for name, sc in classes %}<option value="{{ name }}" {% if r.home.class == name %}selected{% endif %}>{{ class_label(name, sc) }}</option>{% endfor %}
+                      </select>
+                    {% endif %}
+                    {% set home_resizable = not r.home.exists or class_info.get(r.home.class, {}).get("expandable") %}
+                    {% if home_resizable %}
+                      {{ stepper(f, "storage_gb", r.home.size_gb, min=(r.home.size_gb if r.home.exists else min_home_gb)) }} <span>GB</span>
+                    {% else %}
+                      <input form="{{ f }}" type="hidden" name="storage_gb" value="{{ r.home.size_gb }}">
+                      <span>{{ r.home.size_gb }} GB</span>
+                      <span class="text-muted" title="This storage class can't resize volumes">(fixed size)</span>
+                    {% endif %}
+                    <span class="text-muted">/home/{{ r.name }}, /workspace, Docker data</span>
+                    {{ volume_status(r.home) }}
+                  </div>
+
+                  {% for v in r.volumes %}
+                    {% set vf = "vol-" ~ ri ~ "-" ~ v.slug %}
+                    <form id="{{ vf }}" method="post">
+                      <input type="hidden" name="_xsrf" value="{{ xsrf }}">
+                      <input type="hidden" name="username" value="{{ r.name }}">
+                      <input type="hidden" name="slug" value="{{ v.slug }}">
+                    </form>
+                    <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+                      <span class="fw-semibold text-truncate" style="width: 7.5em" title="{{ v.mount }}"><code>{{ v.mount }}</code></span>
+                      <span class="badge text-bg-light border">{{ v.class }}</span>
+                      {% if not v.exists or class_info.get(v.class, {}).get("expandable") %}
+                        {{ stepper(vf, "volume_gb", v.size_gb, min=(v.size_gb if v.exists else min_extra_gb)) }} <span>GB</span>
+                        <button form="{{ vf }}" name="action" value="resize_volume" class="btn btn-outline-primary btn-sm">Resize</button>
+                      {% else %}
+                        <span>{{ v.size_gb }} GB</span> <span class="text-muted">(fixed size)</span>
+                      {% endif %}
+                      <button form="{{ vf }}" name="action" value="remove_volume" class="btn btn-link btn-sm text-danger"
+                              onclick="return confirm('Stop mounting {{ v.mount }} for {{ r.name }}? Its data is kept.')">Remove</button>
+                      {{ volume_status(v) }}
+                    </div>
+                  {% endfor %}
+
+                  {% if r.assigned %}
+                    {% set af = "addvol-" ~ ri %}
+                    <form id="{{ af }}" method="post">
+                      <input type="hidden" name="_xsrf" value="{{ xsrf }}">
+                      <input type="hidden" name="username" value="{{ r.name }}">
+                    </form>
+                    <details>
+                      <summary class="text-primary" style="cursor: pointer">+ Add volume</summary>
+                      <div class="d-flex flex-wrap align-items-center gap-2 mt-1">
+                        <input form="{{ af }}" name="volume_mount" value="/data" class="form-control form-control-sm" style="width: 10em" title="Where it appears in the workspace, e.g. /data or /mnt/datasets" required>
+                        <select form="{{ af }}" name="volume_class" class="form-select form-select-sm w-auto" required>
+                          {% for name, sc in classes %}<option value="{{ name }}" {% if sc.default %}selected{% endif %}>{{ class_label(name, sc) }}</option>{% endfor %}
+                        </select>
+                        {{ stepper(af, "volume_gb", new_extra_gb, min=min_extra_gb) }} <span>GB</span>
+                        <button form="{{ af }}" name="action" value="add_volume" class="btn btn-outline-primary btn-sm">Add volume</button>
+                      </div>
+                    </details>
+                  {% endif %}
+                </td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+          </div>
+        </div>
+        {% endblock %}
+proxy:
+  service:
+    type: NodePort
+    nodePorts:
+      http: 30085                   # deploy.sh sets this from NODE_PORT
+
+singleuser:
+  # Land on JupyterLab, not the bare /user/<name>/: that's nginx's "go to the VNC desktop" redirect,
+  # and /tools/* needs a Jupyter login cookie, which only a Jupyter page (via the hub's OAuth) sets.
+  # Without it, a fresh login looped /tools/vnc/ <-> / ("The page isn't redirecting properly").
+  # The images also break that loop in nginx itself; keep this either way.
+  defaultUrl: /lab
+  cmd: null                        # run the image's own entrypoint (supervisor, nginx, dockerd)
+  uid: 0                            # entrypoint must start as root; it drops to the user itself
+  fsGid: null
+  allowPrivilegeEscalation: true    # sudo inside the workspace
+  extraEnv:
+    WORKSPACE_AUTH_USER: "{username}"   # creates the Linux user and /home/<username>
+    AUTHENTICATE_VIA_JUPYTER: "true"    # every workspace tool (VS Code, VNC, ...) uses the hub login
+    VNC_PW: ""                          # no second password for the desktop - hub login covers it
+    NVIDIA_DRIVER_CAPABILITIES: compute,utility
+  extraFiles:
+    # Under JupyterHub the image runs jupyterhub-singleuser, a jupyter_server app that never reads
+    # the image's NotebookApp config. Enable /tooling/ping for it - nginx checks that endpoint
+    # before serving /tools/* (VS Code, VNC, ...) when AUTHENTICATE_VIA_JUPYTER is on.
+    jupyter-server-config:
+      mountPath: /etc/jupyter/jupyter_server_config.py
+      stringData: |
+        c.ServerApp.jpserver_extensions = {"jupyter_tooling.tooling_handler": True}
+  lifecycleHooks:
+    postStart:
+      # Unprivileged containers get /sys/fs/cgroup and /proc/sys read-only, which breaks nested
+      # `docker run` and dockerd's ip_forward setup. Remount both read-write, then do the same
+      # cgroup v2 setup as Docker's official dind script. If dockerd starts first and exits,
+      # supervisor's autorestart brings it back.
+      exec:
+        command:
+          - /bin/sh
+          - -c
+          - |
+            mount -o remount,rw /sys/fs/cgroup
+            mount -o remount,rw,bind /proc/sys
+            sysctl -w net.ipv4.ip_forward=1
+            if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+              mkdir -p /sys/fs/cgroup/init
+              for i in 1 2 3 4 5; do
+                xargs -rn1 < /sys/fs/cgroup/cgroup.procs > /sys/fs/cgroup/init/cgroup.procs 2>/dev/null || :
+                sed -e 's/ / +/g' -e 's/^/+/' < /sys/fs/cgroup/cgroup.controllers \
+                  > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null && break
+                sleep 1
+              done
+            fi
+            true
+
+  # One volume per user, mounted three times.
+  storage:
+    type: dynamic
+    capacity: 200Gi
+    dynamic:
+      storageClass: null            # cluster default; set a network StorageClass name if you have one
+      pvcNameTemplate: claim-{username}
+      volumeNameTemplate: volume-{username}
+      storageAccessModes: [ReadWriteOnce]
+    homeMountPath: /home/{username}
+    extraVolumeMounts:
+      # Jupyter, VS Code and the terminal default to /workspace - back it with ~/workspace.
+      - name: volume-{username}
+        mountPath: /workspace
+        subPath: workspace
+      # Nested Docker images/layers, kept in the same volume as a hidden folder.
+      - name: volume-{username}
+        mountPath: /var/lib/docker
+        subPath: .docker-data
+      # PyTorch DataLoader workers need more shared memory than the 64 MB default.
+      - name: dshm
+        mountPath: /dev/shm
+    extraVolumes:
+      - name: dshm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 2Gi
+
+  # Users only reach their own pod through the hub's proxy on port 8080; everything else inbound
+  # (VNC, other pods) is blocked by this policy.
+  networkPolicy:
+    enabled: true
+    egressAllowRules:
+      privateIPs: true              # internal registry, LAN services, cluster services
+
+  # On-prem: no cloud metadata server to hide, and the blocker is a privileged init container.
+  cloudMetadata:
+    blockWithIptables: false
+
+# Stop idle servers. Files stay in the volume; containers running inside nested Docker stop too.
+cull:
+  enabled: true
+  timeout: 14400                    # 4 hours idle
+  every: 600
+
+# Don't pre-pull the ~58 GB image onto every node on each helm install/upgrade.
+prePuller:
+  hook:
+    enabled: false
+  continuous:
+    enabled: false
+
+scheduling:
+  userScheduler:
+    enabled: false                  # default kube-scheduler; the assigned node pins user pods
+  userPlaceholder:
+    enabled: false
